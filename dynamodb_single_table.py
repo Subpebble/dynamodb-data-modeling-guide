@@ -10,6 +10,7 @@ Sparse    : only items carrying GSI1PK/GSI1SK appear in GSI1.
 
 Run the local demo (no AWS credentials needed):
     python dynamodb_single_table.py
+    python dynamodb_single_table.py --simulate   # hot-partition study
 
 Production swap: replace InMemoryTable with boto3's Table object --
 each method's docstring shows the real query() call.
@@ -225,5 +226,70 @@ def demo() -> None:
           "Swap InMemoryTable for boto3's Table to run this for real.")
 
 
+
+
+# ------------------------------------------------------- hot-partition study
+# Plain-words version: a partition is one shelf in the warehouse. DynamoDB
+# caps how fast a single shelf can be used (~1,000 write units/sec per
+# partition), no matter how big the whole warehouse is. If one customer
+# (or one status value like PENDING) attracts most of the traffic, that
+# one shelf overheats -- a "hot partition" -- and requests throttle while
+# every other shelf sits idle.
+
+PARTITION_WRITE_LIMIT = 1000  # write capacity units/sec, per partition
+
+
+def zipf_shares(n_users: int, alpha: float) -> list[float]:
+    """Traffic share per user when popularity follows a Zipf curve.
+
+    alpha=0  -> everyone equal. alpha=1 -> the #1 user gets ~2x the #2
+    user, ~10x the #10, ~100x the #100 (a realistic "celebrity" skew).
+    """
+    weights = [1.0 / (rank + 1) ** alpha for rank in range(n_users)]
+    total = sum(weights)
+    return [w / total for w in weights]
+
+
+def simulate(n_users: int = 10_000, writes_per_sec: int = 20_000) -> None:
+    print("== Hot-partition study ==")
+    print(f"{n_users:,} users, {writes_per_sec:,} writes/sec total, "
+          f"per-partition limit {PARTITION_WRITE_LIMIT:,} WCU/sec\n")
+
+    print("User partitions (PK = USER#<id>)")
+    print("-" * 74)
+    for alpha in (0.0, 0.8, 1.0, 1.2):
+        shares = zipf_shares(n_users, alpha)
+        top1 = shares[0] * writes_per_sec
+        top10 = sum(shares[:10]) * writes_per_sec
+        throttled = max(0.0, top1 - PARTITION_WRITE_LIMIT)
+        print(f"alpha {alpha:<4} top user {top1:7.0f}/sec   "
+              f"top 10 {top10:7.0f}/sec ({top10/writes_per_sec:5.1%})   "
+              f"top-user writes throttled {throttled:6.0f}/sec")
+
+    print("\nWrite-sharding the hot key (PK = USER#<id>#<shard 0..9>)")
+    print("-" * 74)
+    shares = zipf_shares(n_users, 1.0)
+    top1 = shares[0] * writes_per_sec
+    for shards in (1, 2, 5, 10, 20):
+        print(f"{shards:>2} shards: hottest partition {top1/shards:6.0f}/sec   "
+              f"cost: reading one user = {shards} quer{'y' if shards == 1 else 'ies'} (scatter-gather + merge)")
+
+    print("\nThe status GSI trap (GSI1PK = STATUS#PENDING)")
+    print("-" * 74)
+    print("Every new order is PENDING, so every write hits ONE GSI partition:")
+    for shards in (1, 10, 20, 40):
+        per = writes_per_sec / shards
+        verdict = "THROTTLED" if per > PARTITION_WRITE_LIMIT else "ok"
+        print(f"{shards:>2} status buckets: {per:6.0f}/sec per partition "
+              f"({verdict}); listing pending = {shards} quer{'y' if shards == 1 else 'ies'}")
+    print("\nTakeaway: the key that makes reads easy (one status, one query) "
+          "is\nthe key that makes writes hot. Shard the write side, pay with "
+          "scatter-gather reads.")
+
+
 if __name__ == "__main__":
-    demo()
+    import sys
+    if "--simulate" in sys.argv:
+        simulate()
+    else:
+        demo()
