@@ -88,7 +88,7 @@ until one user gets famous.
 
 Pattern 4 is why the GSI exists: no base-key query can reach "all pending
 orders" without scanning. The inverted index (`GSI1PK = status`,
-`GSI1SK = created_at`) makes it a single query — and, as §5.3 shows, a
+`GSI1SK = SK` — the order's own sort key, e.g. `ORDER#2026-10#ord-123`, so pending orders list in month and order-id order) makes it a single query — and, as §5.3 shows, a
 single point of heat.
 
 ### Single table vs one table per entity
